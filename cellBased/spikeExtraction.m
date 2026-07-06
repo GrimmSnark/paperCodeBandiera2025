@@ -1,4 +1,5 @@
-function spikeExtraction(exStructPath)
+function spikeExtraction_v2(exStructPath, timeChunk)
+
 % This function completes 'spike' detection on calcium activity of
 % idenitified cells. Calculates spike amplitudes, full width at half max,
 % tau rise and decays
@@ -6,12 +7,17 @@ function spikeExtraction(exStructPath)
 % Written by Michael Savage (michael.savage2@ncl.ac.uk)
 %
 % Inputs-  exStructPath: filepath for exStruct.mat to process
+%          timeChunk: two number vector to specfy in seconds the time chunk
+%                     to process, i.e. [0 120] (first 120 seconds)
 
 %% defaults
 
-zscoreLim = 20;
+zscoreLim = 5;
+minPeakThresh = 0.02;
 % sIQRLim = 0.04;
-frameDiffLimit = 10; % frame closeness limit for small and big spikes
+plotOffset = 0.1;
+plotwaves = 0;
+
 
 %% load exStruct
 
@@ -26,57 +32,115 @@ exStruct = load(exStructPath);
 exStruct = exStruct.exStruct;
 exStruct.cells.zscoreLim = zscoreLim;
 
+% convert time chunk in seconds to frames
+if nargin < 2 || isempty(timeChunk)
+    frameChunk = [1:length(exStruct.frameInfo.frameTime)];
+    cutAUC = 1;
+else
+    frameChunk = round(timeChunk(1):timeChunk(2));
+
+    if frameChunk(1) == 0
+        frameChunk = frameChunk + 1;
+    end
+
+    cutAUC = 0;
+end
+
+exStruct.frameChunkAnalysed = frameChunk;
+
 %% analyse each cell
 exStruct.spikes = [];
 
+if isfield(exStruct, "fps")
+    exStruct.rate = round(exStruct.fps);
+end
+
 for c= 1:exStruct.cellCount
-    dFTrace = exStruct.cells.dF(c,:);
+    dFTrace = exStruct.cells.dF(c,frameChunk);
+    % dFTrace = sgolayfilt(dFTrace,5,exStruct.rate+1);
+    dFTraceFiltered = sgolayfilt(dFTrace,5,11);
+     % dFTraceFiltered = sgolayfilt(dFTrace,5,7);
+
 
     %% zscore
-    [zScore(c,1), sIQR(c,1) ]= dF_zscore(dFTrace);
+    [zScore(c,1), sIQR(c,1) ]= dF_zscore(dFTraceFiltered);
+    exStruct.cells.zScore = zScore;
+    exStruct.cells.zScoreThresholded = zScore > zscoreLim;
+
+    %% Area under trace
+    if cutAUC == 1
+        dFCut = dFTraceFiltered(1:round(length(dFTraceFiltered)*0.97)); % remove last 3% of timepoints to stop aretfact from being counted in AUC
+    else
+        dFCut = dFTraceFiltered;
+    end
+
+
+    % get everything above zero
+    yData = dFCut(dFCut>0);
+    xData = find(dFCut>0);
+    % Calculate the area under the dFTrace for each spike
+    if length(yData) > 1
+        AUC(c) = trapz(xData,yData);
+    else
+        AUC(c) = 0;
+    end
 
     %% 'spike' detection
-    % min peak height
-    %     dFTrace = movmedian(dFTrace,3);
 
-    dF_SD = std(dFTrace);
-    dFMean = mean(dFTrace);
-    minHeight = dFMean + (dF_SD *3);
-    minProm = 2 * dF_SD;
+    dF_SD = std(dFTraceFiltered);
+    % spike detection first pass on filtered data, will be off a few
+    % samples
+    [spikeAmp{c},spikeLocs{c},spikeWidths{c}] = findpeaks(dFTraceFiltered,'MinPeakHeight', minPeakThresh , "MinPeakProminence",dF_SD/2);
 
-    % spike detection
-    %     [spikeAmp{c},spikeLocs{c},spikeWidths{c}] = findpeaks(dFTrace, "MinPeakProminence",minProm);
-    [spikeAmp{c},spikeLocs{c},spikeWidths{c}] = findpeaks(dFTrace,"MinPeakHeight",0.1, "MinPeakProminence",minProm);
+    % for each spike double check the location on the unfiltered data
+    %for each spike
+        for sp = 1:length(spikeLocs{c})
+            try
+            peakCheck = dFTrace(spikeLocs{c}(sp)-3:spikeLocs{c}(sp)+3);
+            peakFilter =  dFTraceFiltered(spikeLocs{c}(sp)-3:spikeLocs{c}(sp)+3);
+            [~, indx] = max(peakCheck);
+            [~, indxFiltered] = max(peakFilter);
+
+            samples2Move = indxFiltered-indx;
+            spikeLocs{c}(sp) = spikeLocs{c}(sp)-samples2Move;
+            catch
+
+            end
+        end
 
     % get tau rise time and decay
-    if ~isempty(spikeLocs{c})
+    % if ~isempty(spikeLocs{c}) && zScore(c) > zscoreLim
+    if ~isempty(spikeLocs{c}) && zScore(c)
+
         % for each spike
         for sp = 1:length(spikeLocs{c})
 
-            sampleSt = spikeLocs{c}(sp)- (exStruct.rate * 1); % take 1 sec before peak onset
+            sampleSt = (spikeLocs{c}(sp)- (exStruct.rate * 2))+1; % take 1 sec before peak onset
+            spikeIndex = (exStruct.rate * 2);
 
             % corection if peak is less than a second before start
             if sampleSt <= 0
                 sampleSt = 1;
             end
 
-            sampleEnd = spikeLocs{c}(sp)+ (exStruct.rate * 4); % take 4 sec after peak onset
+            sampleEnd = spikeLocs{c}(sp)+ (exStruct.rate * 3); % take 4 sec after peak onset
 
             % corection if sample end is greater than dFtrace end
             if sampleEnd > length(dFTrace)
                 sampleEnd = length(dFTrace);
             end
 
-            % get rise time
-            riseSample = dFTrace(sampleSt:spikeLocs{c}(sp));
-
-            % get decay time
-            fallSample = dFTrace(spikeLocs{c}(sp):sampleEnd);
+            % get single transient trace
+            spikeTraceFiltered = dFTraceFiltered(sampleSt:sampleEnd);
+            spikeTrace = dFTrace(sampleSt:sampleEnd);
 
             % rise/decay time threshold
-            %             [riseTime, decayTime, riseTimeIndx, crossIndxFall] = riseTimeDecayFinder(riseSample, fallSample, exStruct.rate);
-            [riseTime, decayTime, riseTimeIndx, crossIndxFall] = riseTimeDecayFinderTriangle(riseSample, fallSample, exStruct.rate);
+            % [riseTime, decayTime, riseTimeIndx, crossIndxFall] = riseTimeDecayFinderTriangle(spikeTraceFiltered, spikeIndex, exStruct.rate);
+            [peakIndex, riseTime, decayTime, riseTimeIndx, crossIndxFall] = riseTimeDecayFinderTriangle(spikeTrace, spikeIndex, exStruct.rate);
 
+            % overwrite peak info with refined version
+            peakJitter = spikeIndex-peakIndex;
+            spikeLocs{c}(sp) = spikeLocs{c}(sp) + peakJitter; 
 
             % add into structure
             riseTimeStruct{c}(sp) = riseTime;
@@ -100,7 +164,7 @@ for c= 1:exStruct.cellCount
     % add firing rate
 
     if any(riseTimeStruct{c})
-        firingRate(c) = length(riseTimeStruct{c})/ (length(exStruct.xyShifts)/exStruct.rate);
+        firingRate(c) = length(riseTimeStruct{c})/ (length(exStruct.frameInfo.frameTime)/exStruct.rate);
         meanAmp(c) = sum(spikeAmp{c})/length(spikeAmp{c});
     else
         firingRate(c) = 0;
@@ -108,194 +172,27 @@ for c= 1:exStruct.cellCount
     end
 end
 
-exStruct.cells.zScore = zScore;
-exStruct.cells.zScoreThresholded = zScore > zscoreLim;
-
-%% small transient correction
-
-whitenedDF = whiten(exStruct.cells.dF);
-riseTimeStructSmall = cell(size(riseTimeStruct));
-decayTimeStructSmall = cell(size(riseTimeStruct));
-riseTimeIndxStructSmall = cell(size(riseTimeStruct));
-decayTimeIndxStructSmall =cell(size(riseTimeStruct));
-spikeLocsSmallDF = cell(size(riseTimeStruct));
-spikeAmpSmallDF = cell(size(riseTimeStruct));
-spikeWidthsSmall = cell(size(riseTimeStruct));
-
-spikeAmpWhitened =[];
-for c= 1:exStruct.cellCount
-    if exStruct.cells.zScoreThresholded(c) == 1
-        dFTraceWhitened = whitenedDF(c,:);
-        dFTraceWhitened = movmad(dFTraceWhitened,20);
-
-        dFTrace = exStruct.cells.dF(c,:);
-
-        %% 'spike' detection
-        % min peak height
-        dF_SD = std(dFTraceWhitened);
-        dFMean = mean(dFTraceWhitened);
-        minProm = 2 * dF_SD;
-
-        % spike detection on whitened data to get the sample to port over
-        % to the raw DF data
-        [~,spikeLocsWhitened{c},~] = findpeaks(dFTraceWhitened,"MinPeakHeight",0.4, "MinPeakProminence",minProm);
-
-
-        % get tau rise time and decay for small spikes in the orignal trace
-        if ~isempty(spikeLocsWhitened{c})
-            % for each spike
-            for sp = 1:length(spikeLocsWhitened{c})
-
-                sampleSt = spikeLocsWhitened{c}(sp)- (exStruct.rate * 2); % take 2 sec before peak onset
-
-                % corection if peak is less than a second before start
-                if sampleSt <= 0
-                    sampleSt = 1;
-                end
-
-                sampleEnd = spikeLocsWhitened{c}(sp)+ (exStruct.rate * 2); % take 2 sec after peak onset
-
-                % corection if sample end is greater than dFtrace end
-                if sampleEnd > length(dFTrace)
-                    sampleEnd = length(dFTrace);
-                end
-
-                % get the peak in the small spike extract
-                try
-                    dFextract = dFTrace(sampleSt:sampleEnd);
-                    [spikeAmpSmallDF{c}(sp), spikeLocsSmallDF{c}(sp), spikeWidthsSmall{c}(sp) ] = findpeaks(dFextract,"MinPeakHeight",0.07,"NPeaks",1);
-                    spikeLocsSmallDF{c}(sp) = spikeLocsSmallDF{c}(sp)+sampleSt-1;
-                catch
-                    spikeAmpSmallDF{c}(sp) = NaN;
-                    spikeLocsSmallDF{c}(sp) = NaN;
-                    spikeWidthsSmall{c}(sp) = NaN;
-                    riseTimeStructSmall{c}(sp) = NaN;
-                    decayTimeStructSmall{c}(sp) = NaN;
-                    riseTimeIndxStructSmall{c}(sp) = NaN;
-                    decayTimeIndxStructSmall{c}(sp) = NaN;
-                    break
-                end
-
-
-                % redo the rise and fall times based on 'new' peak
-                sampleStrRealigned = (spikeLocsSmallDF{c}(sp))- (exStruct.rate * 1); % take 1 sec before peak onset
-
-                % corection if peak is less than a second before start
-                if sampleStrRealigned <= 0
-                    sampleStrRealigned = 1;
-                end
-
-                sampleEnd = spikeLocsSmallDF{c}(sp)+ (exStruct.rate * 4); % take 4 sec after peak onset
-
-                % corection if sample end is greater than dFtrace end
-                if sampleEnd > length(dFTrace)
-                    sampleEnd = length(dFTrace);
-                end
-
-                % get rise time sample
-                riseSample = dFTrace(sampleStrRealigned:spikeLocsSmallDF{c}(sp));
-
-                % get decay time sample
-                fallSample = dFTrace(spikeLocsSmallDF{c}(sp):sampleEnd);
-
-
-                % rise/decay time threshold
-                [riseTime, decayTime, riseTimeIndx, crossIndxFall] = riseTimeDecayFinderTriangle(riseSample, fallSample, exStruct.rate);
-
-                % add into structure
-                riseTimeStructSmall{c}(sp) = riseTime;
-                decayTimeStructSmall{c}(sp) = decayTime;
-                riseTimeIndxStructSmall{c}(sp) = spikeLocsSmallDF{c}(sp)-riseTimeIndx;
-                decayTimeIndxStructSmall{c}(sp) = spikeLocsSmallDF{c}(sp)+crossIndxFall;
-            end
-        else
-            riseTimeStructSmall{c}(sp) = NaN;
-            decayTimeStructSmall{c}(sp) = NaN;
-            riseTimeIndxStructSmall{c}(sp) = NaN;
-            decayTimeIndxStructSmall{c}(sp) = NaN;
+%%  clean decay structure so that it does not exceed the next rise time....
+for i = 1:length(decayTimeIndxStruct)
+    for x = 1:length(decayTimeIndxStruct{i})-1
+        if decayTimeIndxStruct{i}(x) > riseTimeIndxStruct{i}(x+1)
+            decayTimeIndxStruct{i}(x) = riseTimeIndxStruct{i}(x+1)-1;
         end
     end
-
-    % remove zeros
-    riseTimeStructSmall{c} =  riseTimeStructSmall{c}(riseTimeStructSmall{c}>0);
-    decayTimeStructSmall{c} = decayTimeStructSmall{c}(decayTimeStructSmall{c}>0);
-    riseTimeIndxStructSmall{c} = riseTimeIndxStructSmall{c}(riseTimeIndxStructSmall{c}>0);
-    decayTimeIndxStructSmall{c} = decayTimeIndxStructSmall{c}(decayTimeIndxStructSmall{c}>0);
-
-    % remove nans
-    spikeAmpSmallDF{c} =  spikeAmpSmallDF{c}(~isnan(spikeAmpSmallDF{c}));
-    spikeLocsSmallDF{c} = spikeLocsSmallDF{c}(~isnan(spikeLocsSmallDF{c}));
-    spikeWidthsSmall{c} = spikeWidthsSmall{c}(~isnan(spikeLocsSmallDF{c}));
-    riseTimeStructSmall{c} = riseTimeStructSmall{c}(~isnan(riseTimeStructSmall{c}));
-    decayTimeStructSmall{c} = decayTimeStructSmall{c}(~isnan(decayTimeStructSmall{c}));
-    riseTimeIndxStructSmall{c} = riseTimeIndxStructSmall{c}(~isnan(riseTimeIndxStructSmall{c}));
-    decayTimeIndxStructSmall{c} = decayTimeIndxStructSmall{c}(~isnan(decayTimeIndxStructSmall{c}));
 end
 
-%% bug fix to remove duplicate spikes, can occur due to whittening and MAD filtering
-for vv = 1: length(spikeLocsSmallDF)
-
-    if length(spikeLocsSmallDF{vv}) ~= length(unique(spikeLocsSmallDF{vv}))
-        [~, ind] = unique(spikeLocsSmallDF{vv});
-        indexToDupes = find(not(ismember(1:numel(spikeLocsSmallDF{vv}),ind)));
-
-        spikeAmpSmallDF{vv}(indexToDupes) = [];
-        spikeLocsSmallDF{vv}(indexToDupes) = [];
-        spikeWidthsSmall{vv}(indexToDupes) = [];
-        riseTimeStructSmall{vv}(indexToDupes) = [];
-        decayTimeStructSmall{vv}(indexToDupes) = [];
-        riseTimeIndxStructSmall{vv}(indexToDupes) = [];
-        decayTimeIndxStructSmall{vv}(indexToDupes) = [];
-    end
-end
-%% remove small spikes too close to large spikes
-
-% for each cell
-for c= 1:exStruct.cellCount
-    % check if both small and large spikes are not empty
-    if ~isempty(spikeLocsSmallDF{c}) && ~isempty(spikeLocs{c})
-
-        % set up temporary data structs to modify
-        tempSpikeLocs = spikeLocsSmallDF{c};
-
-        deleteFlag = zeros(1,length(tempSpikeLocs));
-        % for each small spike
-        for i = 1:length(spikeLocsSmallDF{c})
-            % get the frame differences
-            frameDiff=  abs(spikeLocs{c}-spikeLocsSmallDF{c}(i));
-
-            % if small spike is close to any large spike then set delete
-            % flag
-
-            if any(frameDiff<=frameDiffLimit)
-                deleteFlag(i) = 1;
-            end
-        end
-
-        ind2Del = find(deleteFlag);
-
-        spikeLocsSmallDF{c}(ind2Del) = [];
-        riseTimeStructSmall{c}(ind2Del) = [];
-        decayTimeStructSmall{c}(ind2Del) = [];
-        riseTimeIndxStructSmall{c}(ind2Del) = [];
-        decayTimeIndxStructSmall{c}(ind2Del) = [];
-        spikeAmpSmallDF{c}(ind2Del) = [];
-        spikeWidthsSmall{c}(ind2Del) = [];
-    end
-
-    % add firing rate
-    if any(riseTimeStructSmall{c})
-        firingRateSmall(c) = length(riseTimeStructSmall{c})/ (length(exStruct.xyShifts)/exStruct.rate);
-        meanAmpSmall(c) = sum(spikeAmpSmallDF{c})/length(spikeAmpSmallDF{c});
-    else
-        firingRateSmall(c) = 0;
-        meanAmpSmall(c) = 0;
-    end
-
-end
-
+% recalucate the decay time structure
+res=cellfun(@(x,y) y-x,spikeLocs,decayTimeIndxStruct, 'UniformOutput',false);
+decayTimeStruct = cellfun(@(x) x/exStruct.rate,res, 'UniformOutput',false);
 
 %% add everything into exStruct
+exStruct.cells.AUC = AUC;
+
+exStruct.spikes = [];
+
+if isfield(exStruct,  'spikesSmall')
+    exStruct = rmfield(exStruct, 'spikesSmall');
+end
 
 % large spikes
 exStruct.spikes.spikeAmp = spikeAmp;
@@ -308,33 +205,22 @@ exStruct.spikes.decayTimeIndx = decayTimeIndxStruct;
 exStruct.spikes.firingRate = firingRate; % firing rate in spk/s
 exStruct.spikes.meanSpikeAmp = meanAmp; % mean spike dF amplitude
 
-% small spikes
-exStruct.spikesSmall.spikeAmp = spikeAmpSmallDF;
-exStruct.spikesSmall.spikeLocs = spikeLocsSmallDF;
-exStruct.spikesSmall.spikeWidths = spikeWidthsSmall;
-exStruct.spikesSmall.riseTime = riseTimeStructSmall;
-exStruct.spikesSmall.decayTime = decayTimeStructSmall;
-exStruct.spikesSmall.riseTimeIndx = riseTimeIndxStructSmall;
-exStruct.spikesSmall.decayTimeIndx = decayTimeIndxStructSmall;
-exStruct.spikesSmall.firingRate = firingRateSmall; % firing rate in spk/s
-exStruct.spikesSmall.meanSpikeAmp = meanAmpSmall; % mean spike dF amplitude
-
 %% Do the coherence metrics
+exStruct = waveCellCoherence(exStruct);
 
-if sum(exStruct.cells.zScoreThresholded) > 0
-    exStruct = waveCellCoherence(exStruct);
-end
 
 %% plot everything
 zscoreFig = figure('units','normalized','outerposition',[0 0 1 1]);
 zscoreAx = gca;
 hold on
 axis tight
-%% plot based on zcore
+%% plot based on zscore
+count = 1;
 for c= 1:exStruct.cellCount
 
-    dFTracePlot = exStruct.cells.dF(c,:) + (c-1)*0.4;
-    offsetVals(c) = (c-1)*0.4;
+    dFTracePlot = exStruct.cells.dF(c,frameChunk) + (count-1)*plotOffset;
+    % offsetVals(c) = (count-1)*plotOffset;
+    count = count +1;
 
     if zScore(c) > zscoreLim
         plot(zscoreAx,dFTracePlot)
@@ -344,48 +230,49 @@ for c= 1:exStruct.cellCount
         try
             % large spikes
             plot(zscoreAx,spikeLocs{c}(:), dFTracePlot(spikeLocs{c}(:)), 'r*');
-
+            % 
             plot(zscoreAx,riseTimeIndxStruct{c} , dFTracePlot(riseTimeIndxStruct{c}), 'b^');
             plot(zscoreAx,decayTimeIndxStruct{c} , dFTracePlot(decayTimeIndxStruct{c}), 'gv');
-
-
-            % small spikes
-            plot(zscoreAx,spikeLocsSmallDF{c}(:), dFTracePlot(spikeLocsSmallDF{c}(:)), '*', 'Color' ,[1 0 1]);
-
-            plot(zscoreAx,riseTimeIndxStructSmall{c} , dFTracePlot(riseTimeIndxStructSmall{c}), 'diamond', 'Color', [0 0 0.5]);
-            plot(zscoreAx,decayTimeIndxStructSmall{c} , dFTracePlot(decayTimeIndxStructSmall{c}), 'diamond', 'Color', [0 0.5 0]);
-
 
         catch
         end
     else
-        plot(zscoreAx,dFTracePlot, '--','Color', [0.5 0.5 0.5]);
-        text(zscoreAx,50,dFTracePlot(50),0,num2str(zScore(c)));
+        % plot(zscoreAx,dFTracePlot, '--','Color', [0.5 0.5 0.5]);
+        % text(zscoreAx,50,dFTracePlot(50),0,num2str(zScore(c)));
     end
 end
 
-% plot waves
-
+%% plot waves
+if plotwaves == 1
 if sum(exStruct.cells.zScoreThresholded) > 0
-
     spikesSorted = exStruct.wavesMetrics.spikesSorted;
 
     for d = 1:max(spikesSorted(:,3))
         wavePoints = spikesSorted(spikesSorted(:,3)==d,:);
 
-        wavePoints(:,2) =  ((wavePoints(:,2))*0.4)-0.4;
+        cellIndex = wavePoints(:,2);% to add amplitude offset to align to the top of the peak
+
+        wavePoints(:,2) =  ((wavePoints(:,2))*plotOffset)-plotOffset;
         wavePoints(:,3) = [];
+
+        % adding peak Y offset to better align
+        for xx = 1: length(cellIndex)
+            wavePoints(xx,2) = wavePoints(xx,2) + spikeAmp{cellIndex(xx)}(find(spikeLocs{cellIndex(xx)}==wavePoints(xx,1)));
+        end
+
         wavePoints = sortrows(wavePoints,2);
 
         plot(wavePoints(:,1)',wavePoints(:,2)', 'LineStyle',':');
     end
 end
+end
 
 tightfig;
 
-fileStruct = dir(exStruct.filePath);
-saveas(zscoreFig,fullfile(fileStruct.folder,[fileStruct.name(1:end-4) 'DF_fig.tif']));
+% fileStruct = dir(exStruct.filePath);
+saveas(zscoreFig,fullfile([exStructPath(1:end-13) '_Fr_' num2str(frameChunk(1)) '_' num2str(frameChunk(end)) '_DF_fig.tif']));
 
 %% save data
 save(exStructPath, "exStruct", '-v7.3');
+
 end

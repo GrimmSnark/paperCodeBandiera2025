@@ -9,6 +9,8 @@ function selectROIs(exStructPath)
 
 %% set default
 
+openTiffStack = 1;
+
 killFlag = 0;
 
 if nargin < 1 || isempty(exStructPath)
@@ -36,13 +38,17 @@ RC = RM.getInstance();
 exStruct = load(exStructPath);
 
 try
-    exStruct = exStruct.metaData;
+    exStruct = exStruct.imageMetaData;
 catch
     exStruct = exStruct.exStruct;
 end
 
 %% get filepath root
 filePathRoot = exStructPath(1:end-13);
+
+if exist([filePathRoot '.nd2'])
+    exStruct.filePath = [filePathRoot '.nd2'];
+end
 
 %% Create the appropriate images for ROI extraction
 
@@ -81,6 +87,10 @@ end
 
 %% open image in FIJI
 MIJ.createImage(imageROI);
+
+if openTiffStack == 1
+    ij.IJ.open(exStruct.filePath);
+end
 
 pause(0.2);
 ij.IJ.run('Set... ', ['zoom=' num2str(magSize) ' x=10 y=50']);

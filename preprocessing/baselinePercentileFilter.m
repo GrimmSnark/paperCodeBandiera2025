@@ -17,9 +17,11 @@ if(nargin<3), filteredCutOff = 60;          end % in seconds
 if(nargin<4), desiredPercentileRank = 50;   end % only valid if rankOrder
 isVerbose = false;
 
+
 % Compute a low-pass median filter
 paddingLength = ceil(length(inputTrace)/1);
 paddedTrace   = [inputTrace(paddingLength:-1:1); inputTrace; inputTrace(paddingLength:-1:1)];
+paddedTrace   = [inputTrace(paddingLength:-1:1); inputTrace; ones(paddingLength,1) * inputTrace(end)];
 %filteredTrace = rankOrderFilter(paddedTrace,round(filteredCutOff*fps),desiredPercentileRank);
 filteredTrace = percentileFilt1(paddedTrace,desiredPercentileRank,round(filteredCutOff*fps));
 filteredTrace = filteredTrace(paddingLength+[1:length(inputTrace)]);
@@ -29,8 +31,10 @@ if(isVerbose), figure; plot(filteredTrace); end
 butterWorthOrder = 1;
 Wn = (1/filteredCutOff)/(fps/2);% normalized cutoff frequency in unit of nyquist frequency
 [b,a] = butter(butterWorthOrder, Wn, 'low');
-highpassFilteredTrace = filtfilt(b,a,[filteredTrace(paddingLength:-1:1); filteredTrace; filteredTrace(1:paddingLength)]);
-highpassFilteredTrace = highpassFilteredTrace(paddingLength+[1:length(inputTrace)]);
+% highpassFilteredTrace = filtfilt(b,a,[filteredTrace(paddingLength:-1:1); filteredTrace; filteredTrace(1:paddingLength)]);
+% highpassFilteredTrace = highpassFilteredTrace(paddingLength+[1:length(inputTrace)]);
+highpassFilteredTrace = filtfilt(b,a,filteredTrace);
+% highpassFilteredTrace = highpassFilteredTrace(paddingLength+[1:length(inputTrace)]);
 if(isVerbose), figure; plot(highpassFilteredTrace); end
 
 function y = rankOrderFilter(x, N, p)

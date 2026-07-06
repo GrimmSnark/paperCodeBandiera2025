@@ -1,4 +1,4 @@
-function prepRetinaCalcium(filePath, motionCorrFlag, motionCorrectionType, createDFPixelMovieFlag, zeroDFStack, channelOrg)
+function prepCalciumData(filePath, motionCorrFlag, motionCorrectionType, createDFPixelMovieFlag, zeroDFStack, channelOrg)
 % This function does basic preprocessing of t series imaging data including
 % meta data, image registration,  creates dF_F pixelwise movie and summary
 % SD images from .nd2 files from FLAME system
@@ -20,11 +20,11 @@ function prepRetinaCalcium(filePath, motionCorrFlag, motionCorrectionType, creat
 %        zeroDFStack - 0/1 to make and negative DF signal zero for the DF
 %                      movies DEFAULT = 1
 %
-%        channelOrg - two element vector showing organisation of calcium 
+%        channelOrg - two element vector showing organisation of calcium
 %                     then blood vessel channels, first element is the
 %                     calcium channel no, the second is the blood vessel
 %                     channel DEFAULT [1 2]
-%                     
+%
 
 %% defaults
 
@@ -63,17 +63,23 @@ end
 
 noOfImagesForAlignment = 100; % number of brightest images used for motion correction template image
 
+nblocks = 4; % splitting tifstack into chunks for computation on mid-low RAM systems
+
 %% get save folder locations
 [folderParts, name, ext ] = fileparts(filePath);
 
+if isempty(name)
+    name = 'e1';
+end
+
 %% read in image file
 if strcmp(ext, '.nd2')  || strcmp(ext, '.czi')
-%     profile on
-    [imStack, metaData] = readFLAMEData(filePath);
+    %     profile on
+    [imStack, imageMetaData] = readFLAMEData(filePath);
 
-%     profile viewer
+    %     profile viewer
     % split into channels
-    imStack = reshape(imStack, size(imStack,1), size(imStack,1), length(metaData.colours.emWavelength), []);
+    imStack = reshape(imStack, size(imStack,1), size(imStack,1), length(imageMetaData.colours.emWavelength), []);
     imStackCal = squeeze(imStack(:,:,calciumChan,:));
 
     imStackBV = [];
@@ -100,23 +106,30 @@ if strcmp(ext, '.nd2')  || strcmp(ext, '.czi')
             saveastiff(imageIMSD, fullfile(folderParts, [name '_BV_SD.tif']));
         end
 
-            %clean up to save space
-            clear('imStackBV');
+        %clean up to save space
+        clear('imStackBV');
     end
 
 else
-    imStackCal = read_Tiffs(filePath);
-    metaData = [];
-    metaData.filePath = filePath;
-    metaData.rate = 10;
-    metaData.image.pixelNum = size(imStackCal, 1);
-    metaData.image.pixelSize = 0.41;
+    % try if a single file, catch if folder
+    try
+        imStackCal = read_Tiffs(filePath);
+    catch
+        imStackCal = readMultipageTifFiles(filePath);
+    end
+
+    imageMetaData = [];
+    imageMetaData.filePath = filePath;
+    imageMetaData.rate = 10;
+    imageMetaData.image.pixelNum = size(imStackCal, 1);
+    imageMetaData.image.pixelSize = 0.41;
 end
 
 
 %% motion correction
 
 if motionCorrFlag == 1
+
     % we want to use the brightness average
     % get image brightness in stack
     imageBrightness = squeeze(mean(imStackCal,[1,2]));
@@ -127,18 +140,18 @@ if motionCorrFlag == 1
     templateImageForReg = uint16(mean(imStackCal(:,:,imageBrightnessIndx(1:noOfImagesForAlignment-1)),3));
 
     disp(['Starting image registration using ' motionCorrectionType ]);
-    [imStackCal,xyShifts, options_nonrigid] = imageRegistration(imStackCal,motionCorrectionType, metaData.image.pixelSize, [], templateImageForReg);
-    metaData.xyShifts = xyShifts;
-    metaData.options_nonrigid = options_nonrigid;
+    [imStackCal,xyShifts, options_nonrigid] = imageRegistration(imStackCal,motionCorrectionType, imageMetaData.image.pixelSize, [], templateImageForReg);
+    imageMetaData.xyShifts = xyShifts;
+    imageMetaData.options_nonrigid = options_nonrigid;
 else
-    metaData.xyShifts = [];
-    metaData.options_nonrigid = [];
+    imageMetaData.xyShifts = [];
+    imageMetaData.options_nonrigid = [];
 end
 
 %% create DF/F image stack
 
 if createDFPixelMovieFlag == 1
-    [dFStack, metaData] = createDFPixelImageStack(imStackCal, metaData);
+    [dFStack, imageMetaData] = createDFPixelImageStack(imStackCal, imageMetaData);
 
     % zero out the minus values if flag
     if zeroDFStack
@@ -155,19 +168,45 @@ if createDFPixelMovieFlag == 1
 end
 %% save meta and SD image
 
-save(fullfile(folderParts, [name '_ExStruct.mat']), 'metaData', '-v7.3');
+if ispc % if on pc
+    save(fullfile(folderParts, [name '_ExStruct.mat']), 'imageMetaData', '-v7.3');
+else % if on mac
+    save(fullfile(filesep, folderParts, [name '_ExStruct.mat']), 'imageMetaData', '-v7.3');
+end
 
 % clean up a little
-clear metaData
+clear imageMetaData
 
 
 if gpuDeviceCount == 1 % tries for GPU  version, which will only work if nvidia CUDA installed
     imageSD = stdGPU(imStackCal);
 else
-    imageSD = std(double(imStackCal),[],3);
+    %% run SD on xy chunks of the image
+    % get the right chunk numbers
+    chunkNo = round(size(imStackCal,2)/nblocks);
+
+    % error corrects
+    chunkStart = 1:chunkNo:size(imStackCal,2);
+    chunkEnd = chunkStart + chunkNo-1;
+    chunkEnd(chunkEnd >= size(imStackCal,2)) = [];
+    chunkEnd(end+1) = size(imStackCal,2);
+    chunkStart(chunkStart >= size(imStackCal,2)) = [];
+
+    for x = 1:nblocks
+        for y = 1:nblocks
+            tempChunk = imStackCal(chunkStart(x): chunkEnd(x), chunkStart(y): chunkEnd(y),:);
+            imageSD(chunkStart(x): chunkEnd(x), chunkStart(y): chunkEnd(y)) = std(double(tempChunk),[],3);
+        end
+    end
 end
 
 imageSD = uint16(mat2gray(imageSD) * 65535);
-saveastiff(imageSD, fullfile(folderParts, [name '_SD.tif']));
+
+
+if ispc % if on pc
+    saveastiff(imageSD, fullfile(folderParts, [name '_SD.tif']));
+else % if on mac
+    saveastiff(imageSD, fullfile(filesep,folderParts, [name '_SD.tif']));
+end
 
 end

@@ -53,7 +53,11 @@ if strcmp(ext, '.nd2')
     imStack = [];
 
 else
-    vol = read_Tiffs(exStruct.filePath);
+    try
+        vol = read_Tiffs(exStruct.filePath);
+    catch
+        vol = readMultipageTifFiles(exStruct.filePath);
+    end
 end
 
 
